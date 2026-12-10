@@ -3,10 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <!-- กำหนด Permissions-Policy ให้หน้าหลักอนุญาตไมโครโฟนและเสียงอัตโนมัติ -->
-    <meta http-equiv="Permissions-Policy" content="microphone=*, autoplay=*, camera=*">
     <title>AI ผู้ช่วยบริการประชาชน - สำนักงานที่ดินจังหวัดลำปาง สาขาแม่ทะ</title>
     <style>
+        /* แก้ไขจาก - เป็น * เพื่อให้รีเซ็ตค่าหน้าจอถูกต้อง */
         * {
             box-sizing: border-box;
             margin: 0;
@@ -17,9 +16,32 @@
             height: 100dvh;
             overflow: hidden;
             background-color: #efeae2;
-            font-family: sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Sarabun", sans-serif;
         }
-        /* กรอบควบคุม iframe ให้แสดงผลเต็มจอและซ่อนแถบแบนเนอร์ Google ด้านบนอย่างพอดี */
+        /* แถบแจ้งเตือนกรณีเปิดผ่าน LINE หรือ Facebook ซึ่งบล็อกไมโครโฟน */
+        .inapp-warning {
+            display: none;
+            background-color: #d97706;
+            color: #ffffff;
+            padding: 10px 14px;
+            font-size: 14px;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            z-index: 9999;
+            position: relative;
+        }
+        .inapp-warning button {
+            background: #ffffff;
+            color: #b45309;
+            border: none;
+            border-radius: 6px;
+            padding: 6px 12px;
+            font-weight: bold;
+            font-size: 13px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
         .iframe-wrapper {
             position: relative;
             width: 100%;
@@ -28,17 +50,23 @@
         }
         .iframe-wrapper iframe {
             position: absolute;
-            top: 0; /* หากมีแถบแจ้งเตือนของ Google ด้านบน ให้เปลี่ยนเป็น -28px */
+            top: 0;
             left: 0;
             width: 100%;
-            height: 100%; /* หากปรับ top เป็น -28px ให้เปลี่ยนเป็น calc(100% + 28px) */
+            height: 100%;
             border: none;
         }
     </style>
 </head>
 <body>
 
-    <div class="iframe-wrapper">
+    <!-- แสดงอัตโนมัติเฉพาะเมื่อเปิดในแอป LINE / Facebook -->
+    <div id="inAppBanner" class="inapp-warning">
+        <span>หากต้องการใช้คำสั่งเสียง กรุณาเปิดผ่านเบราว์เซอร์ Chrome หรือ Safari</span>
+        <button id="openBrowserBtn" type="button">เปิดเบราว์เซอร์</button>
+    </div>
+
+    <div id="iframeWrapper" class="iframe-wrapper">
         <iframe 
             id="maeThaBotFrame"
             src="https://script.google.com/macros/s/AKfycbxzMupvXTzfh_bmxGris0-Vwt1LgsFHPCaIKWdlwedRSpJkWhA5A46ZIc3IjsS_RRCl/exec?page=bot"
@@ -48,16 +76,135 @@
     </div>
 
     <script>
-        // ขอสิทธิ์ไมโครโฟนที่ระดับหน้าเว็บหลัก (Top-Level GitHub Pages) ทันทีเมื่อผู้ใช้ต้องการใช้ไมค์
-        // เพื่อปลดล็อกข้อจำกัดของ iOS Safari และ Android Chrome เมื่อรันผ่าน iframe
+        const botFrame = document.getElementById("maeThaBotFrame");
+        const inAppBanner = document.getElementById("inAppBanner");
+        const iframeWrapper = document.getElementById("iframeWrapper");
+        const openBrowserBtn = document.getElementById("openBrowserBtn");
+
+        // 1. ตรวจสอบ In-App Browser (เช่น สแกน QR Code ผ่าน LINE)
+        (function checkInAppBrowser() {
+            const ua = navigator.userAgent || navigator.vendor || window.opera;
+            const isLine = /Line\//i.test(ua);
+            const isFacebook = /FBAN|FBAV/i.test(ua);
+
+            if (isLine) {
+                // LINE รองรับพารามิเตอร์ openExternalBrowser=1 เพื่อเด้งไป Safari/Chrome ทันที
+                const url = new URL(window.location.href);
+                if (!url.searchParams.has("openExternalBrowser")) {
+                    url.searchParams.set("openExternalBrowser", "1");
+                    window.location.replace(url.toString());
+                    return;
+                }
+            }
+
+            if (isLine || isFacebook) {
+                inAppBanner.style.display = "flex";
+                iframeWrapper.style.height = "calc(100dvh - 48px)";
+                openBrowserBtn.addEventListener("click", () => {
+                    const url = new URL(window.location.href);
+                    url.searchParams.set("openExternalBrowser", "1");
+                    window.open(url.toString(), "_blank");
+                });
+            }
+        })();
+
+        // ตรวจสอบต้นทางของข้อความให้ปลอดภัย (รองรับทั้งโดเมน Google Apps Script และ googleusercontent)
+        function isAllowedOrigin(origin) {
+            return origin === "https://script.google.com" || origin.endsWith(".googleusercontent.com");
+        }
+
+        // 2. ระบบรับเสียงพูดภาษาไทยที่หน้าเว็บหลัก (แก้ปัญหา iOS/Android บล็อกไมค์ใน Iframe ซ้อน)
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let recognition = null;
+        let activeSource = null;
+        let activeOrigin = "*";
+
+        if (SpeechRecognition) {
+            recognition = new SpeechRecognition();
+            recognition.lang = "th-TH";
+            recognition.interimResults = true;
+            recognition.continuous = false;
+
+            recognition.onstart = () => {
+                replyToIframe({ action: "SPEECH_STARTED" });
+            };
+
+            recognition.onresult = (event) => {
+                let transcript = "";
+                let isFinal = false;
+                for (let i = event.resultIndex; i < event.results.length; i++) {
+                    transcript += event.results[i][0].transcript;
+                    if (event.results[i].isFinal) isFinal = true;
+                }
+                replyToIframe({
+                    action: isFinal ? "SPEECH_FINAL" : "SPEECH_INTERIM",
+                    text: transcript
+                });
+            };
+
+            recognition.onerror = (event) => {
+                replyToIframe({
+                    action: "SPEECH_ERROR",
+                    error: event.error
+                });
+            };
+
+            recognition.onend = () => {
+                replyToIframe({ action: "SPEECH_ENDED" });
+            };
+        }
+
+        function replyToIframe(payload) {
+            if (activeSource) {
+                activeSource.postMessage(payload, activeOrigin);
+            } else if (botFrame && botFrame.contentWindow) {
+                botFrame.contentWindow.postMessage(payload, "*");
+            }
+        }
+
+        // 3. รับคำสั่งจากหน้า Google Apps Script ด้านใน
         window.addEventListener("message", async function(event) {
-            if (event.data && event.data.action === "REQUEST_PARENT_MIC") {
+            if (!event.data || !isAllowedOrigin(event.origin)) return;
+
+            activeSource = event.source;
+            activeOrigin = event.origin;
+
+            // ขอสิทธิ์ไมโครโฟนและแจ้งผลกลับเข้า Iframe
+            if (event.data.action === "REQUEST_PARENT_MIC") {
                 try {
                     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
                     stream.getTracks().forEach(t => t.stop());
+                    replyToIframe({ action: "MIC_PERMISSION_RESULT", granted: true });
                 } catch (err) {
-                    console.warn("Parent mic permission check:", err);
+                    console.warn("Parent mic permission error:", err);
+                    replyToIframe({
+                        action: "MIC_PERMISSION_RESULT",
+                        granted: false,
+                        error: err.name || "NotAllowedError"
+                    });
                 }
+            }
+
+            // สั่งเริ่มฟังเสียงพูดจากหน้าหลัก
+            if (event.data.action === "START_PARENT_SPEECH") {
+                if (!recognition) {
+                    replyToIframe({ action: "SPEECH_ERROR", error: "not-supported" });
+                    return;
+                }
+                try {
+                    recognition.lang = event.data.lang || "th-TH";
+                    recognition.start();
+                } catch (e) {
+                    // กรณีสั่ง start ซ้ำขณะกำลังฟังอยู่
+                    console.warn("Speech start warning:", e);
+                }
+            }
+
+            // สั่งหยุดฟังเสียงพูด
+            if (event.data.action === "STOP_PARENT_SPEECH" && recognition) {
+                try {
+                    recognition.stop();
+                } catch (e) {}
             }
         });
     </script>
